@@ -20,27 +20,60 @@ import json
 import math
 import os
 import sys
+import time
 from collections import defaultdict
 import numpy as np
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment
 import requests
-import arcpy
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import frequency
 import scs_runoff
 
-arcpy.env.overwriteOutput = True
+
+
+def get_json(url, cache, name):
+    """Download JSON, waiting out rate limits. A copy is kept, so that a second run does not ask the server again."""
+    key = cache + ".json"
+    if os.path.exists(key):
+        with open(key, encoding="utf-8") as fh:
+            old = json.load(fh)
+        if old.get("url") == url:
+            print(f"Using the saved {name} download", flush=True)
+            return old["data"]
+    why = ""
+    for n in range(5):
+        try:
+            r = requests.get(url, timeout=180)
+            if r.status_code == 200:
+                data = r.json()
+                with open(key, "w", encoding="utf-8") as fh:
+                    json.dump({"url": url, "data": data}, fh)
+                return data
+            why = f"HTTP {r.status_code} {r.text[:150]}"
+            if r.status_code == 429 and ("hourly" in r.text.lower() or "daily" in r.text.lower()):
+                break  # waiting minutes would not help
+            if r.status_code in (400, 401, 403, 404):
+                break
+            wait = 65 if r.status_code == 429 else 10 * (n + 1)
+        except (requests.RequestException, ValueError) as ex:
+            why, wait = f"{type(ex).__name__}: {str(ex)[:150]}", 10 * (n + 1)
+        if n < 4:
+            print(f"DOWNLOAD_RETRY: {name}: {why}; waiting {wait} s", flush=True)
+            time.sleep(wait)
+    raise RuntimeError(f"{name}: {why}")
 
 
 def main():
     ap = argparse.ArgumentParser(description="Fetch historical rainfall, fit Gumbel EV1 and Log-Pearson III, build the IDF from the better fit, and compute SCS Curve Number runoff.")
     ap.add_argument("--work-dir", required=True)
-    ap.add_argument("--end-year", type=int, default=min(2025, datetime.date.today().year - 1))
+    today = datetime.date.today()
+    ap.add_argument("--end-year", type=int, default=today.year - (1 if (today.month, today.day) > (1, 20) else 2), help="Last complete year of rainfall")
     ap.add_argument("--bell-exp", type=float, default=0.28, help="Bell/WMO depth-duration exponent (default 0.28)")
     ap.add_argument("--dist", choices=["auto", "gumbel", "lp3"], default="auto",
                     help="Frequency distribution: auto keeps Gumbel EV1 unless Log-Pearson III lowers the standard error of fit by 20%% or more")
+    ap.add_argument("--allow-one-archive", action="store_true", help="Go on if only one rainfall archive can be downloaded")
     args = ap.parse_args()
 
     work_dir = args.work_dir
@@ -81,9 +114,7 @@ def main():
             f"&start_date=1981-01-01&end_date={end_yr}-12-31"
             f"&daily=precipitation_sum&timezone=UTC"
         )
-        r = requests.get(om_url, timeout=60)
-        r.raise_for_status()
-        js_list = r.json()
+        js_list = get_json(om_url, os.path.join(rain_dir, "_download_open_meteo"), "Open-Meteo")
         if isinstance(js_list, dict):
             js_list = [js_list]
         dates = js_list[0]["daily"]["time"]
@@ -107,9 +138,7 @@ def main():
             f"&longitude={clon:.5f}&latitude={clat:.5f}"
             f"&start=19810101&end={end_yr}1231&format=JSON"
         )
-        r2 = requests.get(np_url, timeout=45)
-        r2.raise_for_status()
-        pdict = r2.json()["properties"]["parameter"]["PRECTOTCORR"]
+        pdict = get_json(np_url, os.path.join(rain_dir, "_download_nasa_power"), "NASA POWER")["properties"]["parameter"]["PRECTOTCORR"]
         for k, val in pdict.items():
             if val is not None and 0.0 <= float(val) < 900.0:
                 dt = f"{k[:4]}-{k[4:6]}-{k[6:8]}"
@@ -118,8 +147,14 @@ def main():
     except Exception as e:
         print("NASA POWER warning:", e, flush=True)
 
-    if not era5_max_daily and not nasa_daily:
-        raise RuntimeError("Both Open-Meteo and NASA POWER rainfall downloads failed.")
+    # Both archives are needed: a missing one would count as zero rainfall and lower the design storms without notice
+    n_days = (datetime.date(end_yr, 12, 31) - datetime.date(1981, 1, 1)).days + 1
+    short = [f"{nm} ({len(d):,} of {n_days:,} days)" for nm, d in (("Open-Meteo", era5_max_daily), ("NASA POWER", nasa_daily)) if len(d) < 0.98 * n_days]
+    if short:
+        msg = "Incomplete rainfall download: " + ", ".join(short) + "."
+        if not args.allow_one_archive or len(short) == 2:
+            raise SystemExit("RAINFALL_FAILED: " + msg + " Try again later (rate limits usually clear within an hour), or use --allow-one-archive to go on with one source.")
+        print("RAINFALL_WARNING: " + msg + " The results rest on one archive.", flush=True)
 
     all_dates = sorted(set(era5_max_daily.keys()) | set(nasa_daily.keys()))
     daily_csv = os.path.join(rain_dir, f"Historical_Daily_Rainfall_{period_str}.csv")
@@ -214,6 +249,8 @@ def main():
 
     # Fit Gumbel EV1 and Log-Pearson III; design storms & IDF use the adopted one
     freq = frequency.analyse(p24_arr, args.dist)
+    if short:
+        freq["notes"].insert(0, "Only one rainfall archive was available: " + ", ".join(short) + " could not be used in full.")
     adopted = freq["candidates"][freq["adopted"]]
     with open(os.path.join(rain_dir, "Frequency_Analysis.json"), "w", encoding="utf-8") as fh:
         json.dump(freq, fh, indent=2)
@@ -274,13 +311,22 @@ def main():
 
     # SCS Curve Number runoff and NRCS unit hydrograph
     storms = {T: float(design_24h[f"{T}-year"]) for T in rps}
-    cn, _ = scs_runoff.weighted_cn(os.path.join(gdb, "LandUse"), os.path.join(gdb, "Soil"))
-    with arcpy.da.SearchCursor(os.path.join(gdb, "Catchment"), ["SHAPE@AREA"]) as cur:
-        area_m2 = sum(r[0] for r in cur)
+    open_engine = cmeta.get("engine") == "open"
+    if open_engine:
+        cn, _ = scs_runoff.cn_from_overlay(os.path.join(in_dir, "cn_overlay.json"))
+        area_m2, catchment = cmeta["morphometry"]["area_m2"], None
+    else:
+        import arcpy
+        arcpy.env.overwriteOutput = True
+        cn, _ = scs_runoff.weighted_cn(os.path.join(gdb, "LandUse"), os.path.join(gdb, "Soil"))
+        catchment = os.path.join(gdb, "Catchment")
+        with arcpy.da.SearchCursor(catchment, ["SHAPE@AREA"]) as cur:
+            area_m2 = sum(r[0] for r in cur)
     scs_res = scs_runoff.compute(area_m2, cn, float(tc_hr), storms)
-    scs_runoff.save_results(run_dir, f"{slug}", scs_res, storms, os.path.join(gdb, "Catchment"))
+    scs_runoff.save_results(run_dir, slug, scs_res, storms, catchment)
 
     complete = {
+        "engine": cmeta.get("engine", "arcgis"),
         "basin_display_name": cmeta["basin_display_name"],
         "basin_slug": slug,
         "utm_epsg": cmeta["utm_epsg"],

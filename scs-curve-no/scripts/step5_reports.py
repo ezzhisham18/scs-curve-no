@@ -63,17 +63,28 @@ def build_blocks(wd):
     add(("title", {
         "tag": "TECHNICAL HYDROLOGICAL & DRAINAGE ENGINEERING REPORT",
         "title": "Watershed Delineation, Morphometric Analysis, Historical Rainfall & IDF Frequency Modeling, and SCS-CN Flood Assessment",
-        "sub": f"{bname} — Catchment Outlet at {o['lat']:.6f}° N, {o['lon']:.6f}° E",
+        "sub": f"{bname} — Catchment Outlet at {latlon(o)}",
         "meta": [("OUTLET (WGS 84)", f"{o['lat']:.6f}°, {o['lon']:.6f}°"),
                  ("PROJECTED CRS", f"{meta['utm_crs_name']} (EPSG:{meta['utm_epsg']})"),
-                 ("PLATFORM", "Esri ArcGIS Pro (Spatial Analyst) & SCS Curve Number method")]}))
+                 ("PLATFORM", platform_label(meta))]}))
     add(("h1", "Executive Summary"))
     add(("p", f"This report documents a complete GIS-based hydrological and surface runoff study for the catchment draining to the "
-              f"specified outlet ({o['lat']:.6f}° N, {o['lon']:.6f}° E). The upstream basin was delineated from the 30 m Copernicus GLO-30 DEM, "
+              f"specified outlet ({latlon(o)}). The upstream basin was delineated from the 30 m Copernicus GLO-30 DEM, "
               f"parameterized for morphometry and Time of Concentration (Tc), intersected with ESA WorldCover land cover and ISRIC SoilGrids-derived "
               f"Hydrologic Soil Groups to derive an area-weighted USDA-NRCS Curve Number, and evaluated under 2- to 100-year design storms calibrated "
               f"from a collected {rain['n_years']}-year ({rain['period']}) daily rainfall archive using the {freq['adopted_name']} distribution, the "
               f"{'better fit of' if freq['adopted'] == freq['best_fit'] else 'distribution set by the user from'} Gumbel EV1 and Log-Pearson III."))
+    sens_p = os.path.join(wd, "Runoff_Results", "Sensitivity_100yr.json")
+    sens = None
+    if os.path.exists(sens_p):
+        with open(sens_p, encoding="utf-8") as f:
+            sens = json.load(f)
+        b0, pk = sens["rows"][0], [r["peak_nrcs"] for r in sens["rows"]]
+        msg = (f"The 100-year peak is a screening value and needs local gauge data before design use. The NRCS equation gives {b0['peak_nrcs']:,.1f} m³/s and a distributed SCS Type II storm gives {b0['peak_type2']:,.1f} m³/s. "
+               f"Changing one input at a time moves the NRCS peak from {min(pk):,.1f} to {max(pk):,.1f} m³/s (Section 6.2).")
+        if b0["peak_nrcs"] > 0 and b0["peak_type2"] < 0.6 * b0["peak_nrcs"]:
+            msg += f" The basin responds quickly (Tc = {tc:.2f} hr), so placing 24 hours of runoff in one short unit duration overstates the peak. The Type II value is the more realistic one here."
+        add(("note", msg))
     add(("kpi", [
         ("DRAINAGE AREA", f"{A:,.2f} km²", f"Perimeter {P:,.2f} km | Relief {m['relief_m']:,.1f} m"),
         ("LONGEST FLOW PATH", f"{L:.2f} km", f"Slope S = {m['channel_slope_pct']:.3f}%"),
@@ -102,8 +113,8 @@ def build_blocks(wd):
     add(("h1", "2. Watershed Delineation, Topography & Stream Network"))
     add(("h2", "2.1 D8 Hydrological Conditioning & Outlet Verification"))
     add(("bullets", [
-        "Boundary-safe DEM windowing: the DEM extent was automatically expanded whenever the preliminary watershed came within 1 km of the DEM edge, so the basin is never clipped.",
-        "Depression filling (Fill) followed by D8 FlowDirection and FlowAccumulation in ArcGIS Pro Spatial Analyst.",
+        "Boundary check: the catchment lies more than 1 km inside the DEM window, so it is not clipped.",
+        "Depression filling (Fill) followed by D8 flow direction and accumulation" + (" (open-source: priority-flood filling, pyflwdir)." if meta.get("engine") == "open" else " in ArcGIS Pro Spatial Analyst."),
         f"Pour-point snapping: the client outlet was snapped {meta['outlet_snapped_utm']['snap_shift_m']:.1f} m to the highest-accumulation channel cell "
         f"({meta['outlet_snapped_utm']['x']:,.1f} E, {meta['outlet_snapped_utm']['y']:,.1f} N), yielding a drainage area of {A:,.2f} km².",
     ]))
@@ -243,10 +254,21 @@ def build_blocks(wd):
                    "widths": [17, 13, 14, 16, 18, 15, 14, 24, 22, 25], "rows": frows}))
     add(("fig", ("Fig8_SCS_Flood_Hydrographs_and_Peaks.png", f"(a) SCS dimensionless unit flood hydrographs (Tp = {Tp:.2f} hr); (b) runoff volume and peak discharge by return period.")))
 
+    if sens:
+        add(("h2", "6.2 Distributed-Storm Check & Sensitivity of the 100-Year Peak"))
+        add(("p", f"The NRCS peak equation, as used above, places the whole 24-hour runoff in one unit duration (D = {D:.2f} hr). As a check, incremental runoff from an SCS Type II 24-hour storm was convolved "
+                  "with the same unit hydrograph. Volumes are unchanged. Type II is itself an assumption and should be replaced where a regional storm pattern exists."))
+        add(("table", {"head": ["Return period", "P24 (mm)", "NRCS equation (m³/s)", "Type II convolved (m³/s)", "Ratio"], "widths": [32, 30, 42, 46, 28],
+                       "rows": [[f"{T}-yr", f"{v['P24_mm']:.2f}", f"{v['peak_nrcs']:,.1f}", f"{v['peak_type2']:,.1f}", f"{v['peak_type2'] / v['peak_nrcs']:.2f}" if v["peak_nrcs"] > 0 else "—"]
+                                for T in RPS for v in [sens["by_return_period"][str(T)]]]}))
+        add(("p", "Each row below changes one input for the 100-year storm and keeps the others at their adopted values."))
+        add(("table", {"head": ["100-year case", "P24 (mm)", "Tc (hr)", "NRCS equation (m³/s)", "Type II convolved (m³/s)"], "widths": [70, 22, 20, 32, 34], "hl_first": True,
+                       "rows": [[r["case"], f"{r['P24_mm']:.1f}", f"{r['Tc_hr']:.2f}", f"{r['peak_nrcs']:,.1f}", f"{r['peak_type2']:,.1f}"] for r in sens["rows"]]}))
+
     add(("h1", "7. Assumptions, Limitations & Recommendations"))
     add(("bullets", [
         "Lumped basin: the model treats the catchment as one unit without channel routing or transmission losses. For large basins (> ~100 km²) sub-divide and route (e.g., Muskingum-Cunge) in HEC-HMS for final design.",
-        f"Unit hydrograph scaling assumes excess rainfall within D = {D:.2f} hr, giving conservative peaks; convolve an SCS Type II or regional design hyetograph for storage design.",
+        f"Unit hydrograph scaling assumes excess rainfall within D = {D:.2f} hr, which overstates the peak, most of all where Tc is short. Compare the distributed-storm values (Section 6.2) and use a regional design hyetograph for final design.",
         "Gridded reanalysis rainfall represents areal averages; verify against local rain-gauge records and apply appropriate Areal Reduction Factors before construction sign-off.",
         f"Depth–duration exponent n = {n_exp} (Bell/WMO convective default) should be replaced with a locally derived ratio when gauge data are available.",
     ]))
@@ -493,6 +515,15 @@ def render_docx(wd, meta, B, out_path):
 # ----------------------------------------------------------------------------
 # PDF via headless Chrome / Edge
 # ----------------------------------------------------------------------------
+def latlon(o, d=6):
+    """'25.467518° N, 34.622716° E' with the right hemisphere letters."""
+    return f"{abs(o['lat']):.{d}f}° {'N' if o['lat'] >= 0 else 'S'}, {abs(o['lon']):.{d}f}° {'E' if o['lon'] >= 0 else 'W'}"
+
+
+def platform_label(meta):
+    return ("Open-source Python (pyflwdir, rasterio)" if meta.get("engine") == "open" else "Esri ArcGIS Pro (Spatial Analyst)") + " & SCS Curve Number method"
+
+
 def render_pdf(html_path, pdf_path):
     browsers = [r"C:\Program Files\Google\Chrome\Application\chrome.exe",
                 r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
@@ -504,9 +535,12 @@ def render_pdf(html_path, pdf_path):
     stage_pdf = os.path.join(tmp, "report.pdf")
     shutil.copy2(html_path, stage_html)
     url = "file:///" + stage_html.replace("\\", "/").lstrip("/")
+    browsers += ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                 shutil.which("microsoft-edge") or "", shutil.which("chrome") or "", os.environ.get("SCS_BROWSER", "")]
+    root = ["--no-sandbox"] if hasattr(os, "geteuid") and os.geteuid() == 0 else []
     for exe in [b for b in browsers if b and os.path.exists(b)]:
         for mode in ["--headless=new", "--headless"]:
-            cmd = [exe, mode, "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--no-pdf-header-footer",
+            cmd = [exe, mode, *root, "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--no-pdf-header-footer",
                    f"--user-data-dir={os.path.join(tmp, 'profile')}", f"--print-to-pdf={stage_pdf}", url]
             try:
                 subprocess.run(cmd, capture_output=True, text=True, timeout=120)
@@ -516,6 +550,16 @@ def render_pdf(html_path, pdf_path):
                 shutil.copy2(stage_pdf, pdf_path)
                 shutil.rmtree(tmp, ignore_errors=True)
                 return True
+    office = shutil.which("soffice") or shutil.which("libreoffice")  # no browser: convert the Word report
+    docx = os.path.splitext(pdf_path)[0] + ".docx"
+    if office and os.path.exists(docx):
+        try:
+            subprocess.run([office, "--headless", "--convert-to", "pdf", "--outdir", os.path.dirname(pdf_path) or ".", docx], capture_output=True, timeout=240)
+        except Exception as ex:
+            print("PDF attempt failed:", ex, flush=True)
+        if os.path.exists(pdf_path) and os.path.getsize(pdf_path) > 1000:
+            shutil.rmtree(tmp, ignore_errors=True)
+            return True
     shutil.rmtree(tmp, ignore_errors=True)
     return False
 

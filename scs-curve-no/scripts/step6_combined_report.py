@@ -84,11 +84,11 @@ def build(R, man, O):
     top_v = max(O, key=lambda o: o["s"]["VOL_100YEAR_M3"])
 
     # ---------------------------------------------------------------- title & summary
-    ll = [f"{o['name']}: {o['d']['outlet_wgs84']['lat']:.5f}°, {o['d']['outlet_wgs84']['lon']:.5f}°" for o in O]
+    ll = [f"{o['name']}: {r5.latlon(o['d']['outlet_wgs84'], 5)}" for o in O]
     add(("title", {"tag": "TECHNICAL HYDROLOGICAL & DRAINAGE ENGINEERING REPORT",
                    "title": "Watershed Delineation, Rainfall Frequency and SCS-CN Flood Assessment", "sub": title.replace("_", " "),
-                   "meta": [("OUTLETS (LAT, LON, WGS 84)", "; ".join(ll) if n <= 4 else f"{n} outlets, listed in Section 2"), ("PROJECTED CRS", crs),
-                            ("PLATFORM", "Esri ArcGIS Pro (Spatial Analyst) & SCS Curve Number method")]}))
+                   "meta": [("OUTLETS (WGS 84)", "; ".join(ll) if n <= 4 else f"{n} outlets, listed in Section 2"), ("PROJECTED CRS", crs),
+                            ("PLATFORM", r5.platform_label(O[0]["d"]))]}))
     add(("h1", "Executive Summary"))
     words = {2: "Two", 3: "Three", 4: "Four", 5: "Five", 6: "Six", 7: "Seven", 8: "Eight", 9: "Nine"}
     add(("p", f"{words.get(n, n)} catchments, {join(o['name'] for o in O) if n <= 6 else 'listed below'}, were delineated and assessed for 2- to 100-year storms. "
@@ -109,6 +109,9 @@ def build(R, man, O):
     def spread(o):
         v = [r["peak_nrcs"] for r in o["sp"]["rows"]]
         return f"{min(v):,.0f} to {max(v):,.0f} m³/s ({o['name']})" if max(v) >= 10 else f"{min(v):,.1f} to {max(v):,.1f} m³/s ({o['name']})"
+    fast = [o for o in O if o["base"]["peak_nrcs"] > 0 and o["base"]["peak_type2"] < 0.6 * o["base"]["peak_nrcs"]]
+    if fast:
+        msg += (f"At {join(o['name'] for o in fast)} the response is quick, so the NRCS equation, which places 24 hours of runoff in one short unit duration, overstates the peak. The Type II value is the more realistic one there. ")
     storm = [o for o in O if any("Check that storm" in t for t in o["fr"]["notes"])]
     msg = "The 100-year peaks are screening values and need local gauge data before design use. "
     msg += ("Changing one input at a time moves the NRCS peak over " + join(spread(o) for o in O) + " (Section 7). ") if n <= 4 else "Section 7 shows how far each peak moves when one input changes. "
@@ -148,7 +151,7 @@ def build(R, man, O):
             t += "The catchments do not overlap, so each outlet is independent of the others."
     add(("p", t))
     side("Parameter", [
-        ("Outlet latitude, longitude (°)", lambda o: f"{o['d']['outlet_wgs84']['lat']:.5f}, {o['d']['outlet_wgs84']['lon']:.5f}"),
+        ("Outlet position (WGS 84)", lambda o: r5.latlon(o["d"]["outlet_wgs84"], 4)),
         ("Snapping distance (m)", lambda o: f"{o['d']['outlet_snapped_utm']['snap_shift_m']:.0f}"),
         ("Drainage area A (km²)", lambda o: f"{o['m']['area_km2']:,.2f}"), ("Perimeter P (km)", lambda o: f"{o['m']['perimeter_km']:,.2f}"),
         ("Elevation min / max (m)", lambda o: f"{o['m']['elev_min_m']:,.1f} / {o['m']['elev_max_m']:,.1f}"), ("Mean elevation (m)", lambda o: f"{o['m']['elev_mean_m']:,.1f}"),

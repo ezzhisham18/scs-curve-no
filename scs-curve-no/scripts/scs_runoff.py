@@ -87,6 +87,15 @@ def weighted_cn(land_use_fc, soil_fc, lu_field="LU", hsg_field="HSG", out_fc=Non
     return weighted / total, total
 
 
+def cn_from_overlay(path):
+    """Area-weighted CN from the land-use / soil areas written by step2_open.py."""
+    import json
+    with open(path, encoding="utf-8") as fh:
+        rows = json.load(fh)
+    total = sum(r["area_m2"] for r in rows)
+    return sum(CN_TABLE[r["LU"]]["ABCD".index(r["HSG"])] * r["area_m2"] for r in rows) / total, total
+
+
 def compute(area_m2, cn, tc_hr, storms_mm):
     """storms_mm: {return period in years: 24-hour depth in mm}. Returns the result dict used by the reports."""
     res = {"AREA_M2": round(area_m2, 1), "CN": round(cn, 4), "S_MM": round(retention_mm(cn), 4), "TC_HR": round(tc_hr, 4)}

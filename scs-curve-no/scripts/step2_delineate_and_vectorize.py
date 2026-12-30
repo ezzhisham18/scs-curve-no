@@ -17,6 +17,7 @@ import math
 import os
 import numpy as np
 import arcpy
+from classes import HSG_CODE_MAP, SNAP_TESTS_M, WC_TO_NRCS_LU, choose_snap
 from arcpy.sa import (
     Fill, FlowDirection, FlowAccumulation, SnapPourPoint,
     Watershed, FlowLength, Slope, Con, StreamOrder, StreamToFeature, ExtractByMask
@@ -31,21 +32,6 @@ D8_STEP = {
     16: (0, -1), 32: (-1, -1), 64: (-1, 0), 128: (-1, 1),
 }
 
-WC_TO_NRCS_LU = {
-    10: "Tree cover",
-    20: "Shrubland",
-    30: "Grassland",
-    40: "Agricultural",
-    50: "Commercial",
-    60: "Bare soil / desert",
-    70: "Bare soil / desert",
-    80: "Water",
-    90: "Grassland",
-    95: "Tree cover",
-    100: "Bare soil / desert",
-}
-HSG_CODE_MAP = {1: "A", 2: "B", 3: "C", 4: "D"}
-
 
 def ensure_gdb(in_dir: str) -> str:
     gdb = os.path.join(in_dir, "Inputs.gdb")
@@ -54,7 +40,7 @@ def ensure_gdb(in_dir: str) -> str:
     return gdb
 
 
-def run_delineate(work_dir: str, snap_radius_m: float):
+def run_delineate(work_dir: str, snap_m):
     in_dir = os.path.join(work_dir, "Input_Data")
     gdb = ensure_gdb(in_dir)
     with open(os.path.join(in_dir, "outlet_info.json"), "r", encoding="utf-8") as fh:
@@ -84,6 +70,21 @@ def run_delineate(work_dir: str, snap_radius_m: float):
     filled = Fill(dem_ras)
     fdir = FlowDirection(filled, "NORMAL")
     facc = FlowAccumulation(fdir, "", "FLOAT")
+
+    # Drainage area reached at several snap distances, to judge whether --snap-m finds the intended channel
+    auto = snap_m == "auto"
+    tests = sorted(set(SNAP_TESTS_M) | (set() if auto else {float(snap_m)}))
+    k = int(math.ceil(max(tests) / cell_m)) + 1
+    c0, r0 = int((ox - dem_ext.XMin) / cell_m), int((dem_ext.YMax - oy) / cell_m)
+    c1, r1 = max(c0 - k, 0), max(r0 - k, 0)
+    r2 = min(r0 + k + 1, dem_ras.height)
+    win = arcpy.RasterToNumPyArray(facc, arcpy.Point(dem_ext.XMin + c1 * cell_m, dem_ext.YMax - r2 * cell_m), min(c0 + k + 1, dem_ras.width) - c1, r2 - r1, nodata_to_value=0)
+    ii, jj = np.ogrid[r1:r1 + win.shape[0], c1:c1 + win.shape[1]]
+    away = np.hypot(ii - r0, jj - c0) * cell_m
+    opts = {str(int(q)): round(float(np.where(away <= q, win, 0).max() + 1) * cell_m ** 2 / 1e6, 3) for q in tests}
+    snap_radius_m = choose_snap(opts) if auto else float(snap_m)
+    print("SNAP_OPTIONS_KM2=" + json.dumps(opts), flush=True)
+    print("SNAP_USED=" + json.dumps({"m": snap_radius_m, "auto": auto, "area_km2": opts[str(int(snap_radius_m))]}), flush=True)
 
     # Snap pour point to highest-accumulation channel cell within snap_radius_m
     snapped_ras = SnapPourPoint(outlet_raw_fc, facc, snap_radius_m)
@@ -253,6 +254,7 @@ def run_delineate(work_dir: str, snap_radius_m: float):
         prof_z_m.append(round(elevs_m[-1], 2))
 
     morph_json = {
+        "engine": "arcgis",
         "basin_display_name": info["basin_display_name"],
         "basin_slug": info["basin_slug"],
         "utm_epsg": utm_epsg,
@@ -375,7 +377,7 @@ def main():
     ap = argparse.ArgumentParser(description="Delineate catchment & vectorize LULC/Soil HSG in ArcGIS Pro.")
     ap.add_argument("--work-dir", required=True)
     ap.add_argument("--stage", choices=["delineate", "vectorize"], required=True)
-    ap.add_argument("--snap-m", type=float, default=90.0)
+    ap.add_argument("--snap-m", default="auto", help="Snapping distance in metres, or auto")
     args = ap.parse_args()
 
     if args.stage == "delineate":

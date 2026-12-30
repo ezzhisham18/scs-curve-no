@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Author: Dr. Hesham Ezz (ezz.hisham@gmail.com). Free for academic use; consulting or commercial use requires a one-time fee (see LICENSE.md).
 r"""
-step4_figures.py — Generic 300-DPI Engineering Figures (GDAL/OGR + Matplotlib, NO arcpy)
+step4_figures.py — Generic 300-DPI Engineering Figures (geo.py + Matplotlib, never arcpy)
 Reads the JSON/shapefile/raster outputs of steps 1-3 inside <work_dir> and writes:
   Report_Figures/Fig1_Catchment_on_Satellite_Image.jpg   (needs step1 --stage imagery; skipped if missing)
   Report_Figures/Fig2_DEM_Elevation_and_Catchment.png
@@ -18,7 +18,7 @@ import json
 import math
 import os
 import numpy as np
-from osgeo import gdal, ogr
+import geo
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -26,7 +26,6 @@ import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe_
 from matplotlib.colors import LightSource
 
-gdal.UseExceptions()
 plt.rcParams.update({
     "font.family": "sans-serif",
     "font.sans-serif": ["Segoe UI", "Arial", "DejaVu Sans"],
@@ -54,29 +53,8 @@ HSG_COLS = {1: ("#bbf7d0", "HSG A — High infiltration"), 2: ("#fde68a", "HSG B
 
 
 def read_vector_km(shp_path, attr_names=()):
-    ds = ogr.Open(shp_path)
-    lyr = ds.GetLayer(0)
-    feats = []
-    for feat in lyr:
-        attrs = {a: feat.GetField(a) for a in attr_names}
-        geom = feat.GetGeometryRef()
-        parts = []
-        if geom is not None:
-            gname = geom.GetGeometryName()
-            if gname == "POLYGON":
-                parts.append(np.array(geom.GetGeometryRef(0).GetPoints())[:, :2] / 1000.0)
-            elif gname == "MULTIPOLYGON":
-                for j in range(geom.GetGeometryCount()):
-                    parts.append(np.array(geom.GetGeometryRef(j).GetGeometryRef(0).GetPoints())[:, :2] / 1000.0)
-            elif gname == "LINESTRING":
-                parts.append(np.array(geom.GetPoints())[:, :2] / 1000.0)
-            elif gname == "MULTILINESTRING":
-                for j in range(geom.GetGeometryCount()):
-                    parts.append(np.array(geom.GetGeometryRef(j).GetPoints())[:, :2] / 1000.0)
-        feats.append((attrs, parts))
-    ext = lyr.GetExtent()
-    ds = None
-    return feats, [e / 1000.0 for e in ext]
+    feats, ext = geo.read_shp(shp_path, attr_names)
+    return [(a, [q / 1000.0 for q in parts]) for a, parts in feats], [e / 1000.0 for e in ext]
 
 
 def nice_bar_km(span_km):
@@ -129,26 +107,14 @@ def main():
     extent = [xlim[0], xlim[1], ylim[0], ylim[1]]
 
     # Catchment mask
-    mds = gdal.GetDriverByName("MEM").Create("", GW, GH, 1, gdal.GDT_Byte)
-    mds.SetGeoTransform([bounds_m[0], (bounds_m[2] - bounds_m[0]) / GW, 0, bounds_m[3], 0, -(bounds_m[3] - bounds_m[1]) / GH])
-    ds_c = ogr.Open(os.path.join(in_dir, "Catchment.shp"))
-    lyr_c = ds_c.GetLayer(0)
-    mds.SetProjection(lyr_c.GetSpatialRef().ExportToWkt())
-    gdal.RasterizeLayer(mds, [1], lyr_c, burn_values=[1])
-    mask = mds.GetRasterBand(1).ReadAsArray() > 0
-    mds = None
-    ds_c = None
+    mask = geo.rasterize_shp(os.path.join(in_dir, "Catchment.shp"), bounds_m, (GW, GH))
 
-    def grid(tif, alg, dtype, nod):
-        ds = gdal.Warp("", tif, options=gdal.WarpOptions(format="MEM", outputBounds=bounds_m, width=GW, height=GH,
-                                                          resampleAlg=alg, outputType=dtype, dstNodata=nod))
-        a = ds.GetRasterBand(1).ReadAsArray().astype(float)
-        ds = None
-        return a
+    def grid(tif, method, dtype, nodata):
+        return geo.warp(os.path.join(in_dir, tif), int(meta["utm_epsg"]), bounds_m, size=(GW, GH), method=method, dtype=dtype, nodata=nodata)[0].astype(float)
 
-    dem = grid(os.path.join(in_dir, "DEM_Catchment_Clipped_UTM.tif"), "bilinear", gdal.GDT_Float32, -9999)
-    lulc = grid(os.path.join(in_dir, "LULC_WorldCover_UTM.tif"), "near", gdal.GDT_Byte, 0)
-    hsg = grid(os.path.join(in_dir, "Soil_HSG_250m_UTM.tif"), "near", gdal.GDT_Byte, 0)
+    dem = grid("DEM_Catchment_Clipped_UTM.tif", "bilinear", "float32", -9999)
+    lulc = grid("LULC_WorldCover_UTM.tif", "nearest", "uint8", 0)
+    hsg = grid("Soil_HSG_250m_UTM.tif", "nearest", "uint8", 0)
     dem[(dem < -1000) | (~mask)] = np.nan
 
     ox = meta["outlet_snapped_utm"]["x"] / 1000.0
@@ -185,12 +151,10 @@ def main():
     # ---- Fig 1: Catchment boundary on satellite image
     sat = os.path.join(in_dir, "Satellite_Imagery_UTM.tif")
     if os.path.exists(sat):
-        ds = gdal.Open(sat)
-        g = ds.GetGeoTransform()
-        img = np.moveaxis(ds.ReadAsArray()[:3], 0, 2)
-        sx = [g[0] / 1000.0, (g[0] + g[1] * ds.RasterXSize) / 1000.0]
-        sy = [(g[3] + g[5] * ds.RasterYSize) / 1000.0, g[3] / 1000.0]
-        ds = None
+        arr, g = geo.read_tif(sat)
+        img = np.moveaxis(arr[:3], 0, 2)
+        sx = [g[0] / 1000.0, (g[0] + g[1] * img.shape[1]) / 1000.0]
+        sy = [(g[3] + g[5] * img.shape[0]) / 1000.0, g[3] / 1000.0]
         dx, dy = sx[1] - sx[0], sy[1] - sy[0]
         fig, ax = plt.subplots(figsize=(8.6, min(9.4, 1.0 + 7.6 * dy / dx)), dpi=300)
         ax.imshow(img, extent=[sx[0], sx[1], sy[0], sy[1]], origin="upper", interpolation="lanczos", zorder=1)

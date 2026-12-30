@@ -198,9 +198,30 @@ def _shp_points(path: str):
                 pts.append((c.GetX(), c.GetY(), 0.0, nm))
         return pts
     try:
+        import rasterio.warp
+        import shapefile
+        with shapefile.Reader(path) as sf:
+            prj = os.path.splitext(path)[0] + ".prj"
+            crs = "EPSG:4326"
+            if os.path.exists(prj):
+                with open(prj, encoding="utf-8", errors="replace") as fh:
+                    crs = rasterio.crs.CRS.from_wkt(fh.read())
+            nf = next((f[0] for f in sf.fields if f[0].lower() in ("name", "outlet", "label")), None)
+            for sr in sf.iterShapeRecords():
+                q = sr.shape.points
+                if not q:
+                    continue
+                if sf.shapeType not in (1, 8, 11, 18, 21, 28):  # not points: use the middle of the extent
+                    q = [((min(v[0] for v in q) + max(v[0] for v in q)) / 2, (min(v[1] for v in q) + max(v[1] for v in q)) / 2)]
+                xs, ys = rasterio.warp.transform(crs, "EPSG:4326", [v[0] for v in q], [v[1] for v in q])
+                pts += [(x, y, 0.0, str(sr.record[nf] or "") if nf else "") for x, y in zip(xs, ys)]
+        return pts
+    except ImportError:
+        pass
+    try:
         import arcpy
     except ImportError:
-        return []
+        raise SystemExit("Reading a shapefile needs rasterio and pyshp: pip install rasterio pyshp")
     names = [f.name for f in arcpy.ListFields(path)]
     nf = next((f for f in names if f.lower() in ("name", "outlet", "label")), None)
     with arcpy.da.SearchCursor(path, ["SHAPE@"] + ([nf] if nf else [])) as cur:
@@ -236,7 +257,7 @@ def parse_all_outlets(path: str):
     for q in pts:
         if not any(abs(q[0] - u[0]) < 1e-6 and abs(q[1] - u[1]) < 1e-6 for u in uniq):
             uniq.append(q)
-    return uniq if len(uniq) > 1 else [parse_outlet_input(path)]
+    return uniq if len(uniq) > 1 or (uniq and ext == ".shp") else [parse_outlet_input(path)]
 
 
 def _slug(txt: str):
