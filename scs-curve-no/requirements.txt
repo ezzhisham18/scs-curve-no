@@ -1,0 +1,13 @@
+# Free engine (not needed when ArcGIS Pro does the map processing)
+numpy
+scipy
+matplotlib
+pillow
+requests
+openpyxl
+rasterio
+shapely
+pyshp
+pyflwdir
+# Word report
+python-docx
