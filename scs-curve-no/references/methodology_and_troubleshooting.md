@@ -34,7 +34,6 @@
   $$\log_{10} P_{24,T} = \bar{y} + K_T(g)\,s$$
   Zero annual maxima are handled by conditional probability, $F' = (F - P_0)/(1 - P_0)$. No regional skew weighting is applied.
 - **Automatic selection:** both are fitted by moments, and compared by the standard error of fit: $SE = \sqrt{\sum (x_i - \hat{x}_i)^2/(N - m)}$, with Cunnane positions $F_i = (i - 0.4)/(N + 0.2)$ and $m = 2$ (Gumbel) or $3$ (LP3). LP3 is adopted only if its $SE$ is at least 20% below Gumbel's; the extra parameter otherwise wins too often on samples that are truly Gumbel (81% against 27% in simulated 45-year samples, $C_v = 0.25$). PPCC and a bootstrap 90% range of $P_{100}$ are reported but do not decide.
-- **Cloud fallback:** call `frequency.analyse(p24_values)` from `scripts/frequency.py` and use `candidates[adopted]["depths_24h_mm"]`. Save the returned dict as `Rainfall_IDF/Frequency_Analysis.json`, because steps 4 and 5 read it.
 - **Bell / WMO Depth-Duration-Frequency Scaling ($n = 0.28$ for convective arid/semi-arid storms; adjust $n \in [0.25, 0.35]$ if local gauge ratios are supplied):**
   $$P(D,T) = P_{24,T}\left(\frac{D}{24}\right)^{0.28}, \qquad i(D,T) = \frac{P(D,T)}{D}\;\text{(mm/hr)}$$
 
@@ -43,24 +42,29 @@ $$Q = \frac{(P - I_a)^2}{P - I_a + S}\;\text{(for }P > I_a\text{, else }0\text{)
 
 ---
 
-## 2. Windows ArcGIS Pro & Sandbox Troubleshooting Rules
+## 2. The Two Engines
 
-1. **Never import `osgeo.gdal` and `arcpy` in the same Python process:** Mixing GDAL C++ bindings and `arcpy` causes a DLL teardown crash on Windows (`exit code != 0` after script completion). Keep GDAL raster fetching (`step1_fetch_rasters_gdal.py`) and ArcPy geoprocessing (`step2_delineate_and_vectorize.py`) in separate Python invocations.
-2. **Do not call `arcpy.CheckInExtension("Spatial")` right before process exit:** Let the Python interpreter release the Spatial Analyst license automatically on exit to prevent teardown crashes.
-3. **OGR Geometry Garbage-Collection Trap:** Never chain `lyr.GetNextFeature().GetGeometryRef().Centroid()` in one expression; assign `feat = lyr.GetNextFeature()` to a local variable until geometry extraction finishes.
-4. **ArcPy License & Network Access:**
-   - Scripts downloading external rasters/APIs (`step1_fetch_rasters_gdal.py`, `step3_rainfall_idf_and_scs.py`) or checking Esri registry licenses (`arcpy`) require network/registry access outside strict sandboxes.
-   - Pure local file processing, matplotlib figure rendering, HTML generation, and `python-docx` Word generation run cleanly inside standard sandboxes.
-5. **Headless Chrome/Edge PDF Rendering on Windows:**
-   - Stage HTML to a path **without spaces** (or pass `file:///...` via Python `subprocess.run` list arguments) with `--headless=new --disable-gpu --no-first-run --no-default-browser-check --no-pdf-header-footer --user-data-dir=<temp_profile_dir> --print-to-pdf=<temp_pdf_path>`, then copy the generated PDF to the final destination folder.
+Both use the same data, land-use and soil classes, equations, rainfall analysis, figures and reports. They differ in the map processing:
+
+| Step | `arcgis` (`step2_delineate_and_vectorize.py`) | `open` (`step2_open.py`) |
+|---|---|---|
+| Depressions | Spatial Analyst Fill | Priority-flood filling (Wang and Liu, 2006) in `pyflwdir` |
+| Flow direction | D8, steepest descent | D8, steepest descent on the filled surface; across flats, the flooding order |
+| Land use and soil overlay | Smoothed polygons | Exact 30 m cells |
+| Vector output | Geodatabase and shapefiles | Shapefiles |
+
+Comparison on two wadi basins in Egypt, both from the same DEM and at a 250 m snap: areas of 771.97 and 841.70 km² in both engines, longest flow path within 0.06%, Kirpich $T_c$ within 0.07%, $CN$ within 0.02 and 0.01 units. Mapped stream length is about 2.5% longer in the open engine because ArcGIS smooths the lines. Basins with large flats or many depressions can differ more.
+
+**Automatic snapping** (`classes.choose_snap`): 90 m is kept unless it reaches less than 1 km² while a channel at least 20 times larger lies within 400 m. Then the smallest of 150, 250 and 400 m that reaches half of the 400 m area is used.
 
 ---
 
-## 3. Cloud / Non-ArcGIS Fallback Mode (e.g., Claude.ai Container Without Local ArcGIS Pro)
+## 3. Troubleshooting
 
-If `C:\Program Files\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\python.exe` (or `arcpy`) is not available in the execution environment:
-1. Run `parse_outlet.py` to extract WGS84 `(lon, lat)` and UTM `EPSG`.
-2. Use `rasterio` / `gdal` + `pysheds` (or `scipy.ndimage` / `whitebox` D8 flow routing) on the Copernicus GLO-30 DEM (`https://copernicus-dem-30m.s3.amazonaws.com/...`) to perform depression filling, D8 flow direction/accumulation, pour-point snapping, watershed masking, Strahler stream extraction, and D8 longest flow path tracing.
-3. Intersect the raster masks of `Catchment`, `ESA WorldCover`, and `ISRIC SoilGrids + Slope HSG` directly in `numpy` using `CN_TABLE` in `scripts/scs_runoff.py` to compute the area-weighted $CN_{II}$, $S$, $I_a$, runoff depths $Q_T$, volumes $V_T$, peak discharges $q_{p,T}$, and flood hydrographs (`compute()` and `hydrographs()` in the same file).
-4. Run `step4_figures_and_reports.py` (which depends only on `numpy`, `matplotlib`, `PIL`/`osgeo` or `rasterio`, and `python-docx`) to generate the identical 8 300-DPI figures, editable `.docx` report, standalone `.html` report, and `.pdf` report.
-5. For several outlets, run items 2–4 per folder listed in `outlets.json`, then `sensitivity.py`, `overview_map.py` (needs GDAL and internet access for the imagery) and `step6_combined_report.py`.
+1. **`arcpy` and `osgeo` in one process** crash on Windows at exit. The scripts keep them in separate processes; do the same in any new code.
+2. **ArcGIS Pro is installed but not used:** run `run_study.py --check`. The `arcgis` entry gives the reason, usually a Spatial Analyst licence that is unavailable or signed out.
+3. **`RAINFALL_FAILED`:** a rainfall archive refused or broke the download. Open-Meteo's free service has minute, hour and day limits, and one outlet uses a large share of the hourly limit. Wait and use `--resume`; finished downloads are kept in `Rainfall_IDF/_download_*.json`.
+4. **`Cannot reach the data server`:** no internet access, or the site is blocked. See the list of sites in `SKILL.md`.
+5. **`EDGE_HIT_EXPAND_BBOX`:** the catchment touched the DEM edge. `run_study.py` enlarges the DEM by itself, up to eight times. Very large rivers are outside the scope of a lumped model.
+6. **PDF missing:** install Chrome, Edge, Chromium or LibreOffice, set `SCS_BROWSER` to a browser's path, or print the HTML file to PDF.
+7. **OneDrive or other synced folders** can lock geodatabases while they sync. Use a local folder if ArcGIS reports lock errors.
